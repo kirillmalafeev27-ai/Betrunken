@@ -1,24 +1,154 @@
 import express from 'express';
 import { fileURLToPath } from 'url';
 import path from 'path';
-import OpenAI from 'openai';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3000;
 app.use(express.json());
 
-const aitunnelClient = process.env.AITUNNEL_API_KEY
-  ? new OpenAI({
-      apiKey: process.env.AITUNNEL_API_KEY,
-      baseURL: 'https://api.aitunnel.ru/v1',
-    })
-  : null;
-
-const AITUNNEL_MODELS = (process.env.AITUNNEL_MODELS || 'gpt-5.4,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini')
+const AITUNNEL_MODELS = (process.env.AI_MODELS || process.env.AITUNNEL_MODELS || process.env.AI_MODEL ||
+  process.env.AITUNNEL_MODEL || 'gpt-6-luna')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
+
+// Сколько ждать модель. Без таймаута зависший запрос держал соединение бесконечно.
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 90_000);
+
+// Глубина рассуждения для gpt-5/gpt-6 (reasoning_effort); 'off' — не передавать. Без неё модель
+// рассуждает до предела токенов: отвечает дольше таймаута, а вызов оплачивается целиком.
+const AI_REASONING_EFFORT = (() => {
+  const value = String(process.env.AI_REASONING_EFFORT ?? 'low').trim().toLowerCase();
+  return value && value !== 'off' ? value : null;
+})();
+
+// Предохранитель: после AI_MAX_FAILURES платных неудач подряд (таймаут, пустой или нечитаемый
+// ответ) сервер перестаёт обращаться к модели на AI_PAUSE_MS, каждая следующая пауза вдвое дольше
+// (до 6 ч). Игра в это время берёт встроенные вопросы, а запросы клиента ничего не стоят.
+// Раньше клиент просил новую партию на каждом вопросе, и каждый неудачный вызов оплачивался.
+const AI_MAX_FAILURES = Math.max(1, Number(process.env.AI_MAX_FAILURES || 3));
+const AI_PAUSE_MS = Math.max(0, Number(process.env.AI_PAUSE_MS || 10 * 60_000));
+const aiGuard = { failures: 0, pauses: 0, pausedUntil: 0 };
+
+function notePaidFailure(reason) {
+  aiGuard.failures += 1;
+  if (aiGuard.failures < AI_MAX_FAILURES) return;
+  aiGuard.failures = 0;
+  aiGuard.pauses += 1;
+  const pauseMs = Math.min(AI_PAUSE_MS * 2 ** (aiGuard.pauses - 1), 6 * 60 * 60_000);
+  aiGuard.pausedUntil = Date.now() + pauseMs;
+  console.warn(`[ai] ${AI_MAX_FAILURES} paid failures in a row (last: ${reason}) — AI paused for ${Math.round(pauseMs / 60_000)} min`);
+}
+
+function notePaidSuccess() {
+  aiGuard.failures = 0;
+  aiGuard.pauses = 0;
+}
+
+function aiKey() {
+  return process.env.AITUNNEL_API_KEY || '';
+}
+
+function aiBaseUrl() {
+  return (process.env.AI_BASE_URL || 'https://api.aitunnel.ru/v1').replace(/\/$/, '');
+}
+
+// Запрос к модели. Следующая модель из списка пробуется, только если эта отказала сразу
+// (HTTP-ошибка: модели нет, сервис недоступен) — такой отказ не тарифицируется. Если модель
+// приняла запрос, AI Tunnel берёт деньги за всё, что она сгенерировала, даже когда мы не дождались
+// ответа. Поэтому на таймауте, обрыве и пустом ответе перебор останавливается: следующая модель
+// стоила бы ещё столько же (раньше за один запрос уходило до пяти платных вызовов подряд).
+async function requestAiText(prompt, maxTokens, systemPrompt = '') {
+  const key = aiKey();
+  if (!key) {
+    const error = new Error('AITUNNEL_API_KEY is not configured');
+    error.statusCode = 503;
+    throw error;
+  }
+
+  const fail = (statusCode, message) => {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+  };
+
+  const pausedFor = aiGuard.pausedUntil - Date.now();
+  if (pausedFor > 0) {
+    throw fail(503, `AI paused after repeated failures, retry in ${Math.ceil(pausedFor / 60_000)} min`);
+  }
+
+  const errors = [];
+  for (const model of AITUNNEL_MODELS) {
+    // Рассуждающие модели не принимают max_tokens и просят max_completion_tokens; старые (gpt-4o)
+    // не знают reasoning_effort. На такой отказ (400, бесплатный) та же модель повторяется.
+    let tokenField = 'max_tokens';
+    let effort = AI_REASONING_EFFORT;
+    for (;;) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+      let response;
+      let bodyText;
+      try {
+        response = await fetch(`${aiBaseUrl()}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            [tokenField]: maxTokens,
+            ...(effort ? { reasoning_effort: effort } : {}),
+            messages: [
+              ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+              { role: 'user', content: prompt },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        bodyText = await response.text();
+      } catch (error) {
+        const reason = error?.name === 'AbortError'
+          ? `no answer within ${Math.round(AI_TIMEOUT_MS / 1000)} s`
+          : error?.message || String(error);
+        console.warn(`[ai] ${model}: ${reason} — stop, the call is already billed`);
+        notePaidFailure(`${model}: ${reason}`);
+        throw fail(504, `AI generation stopped at ${model}: ${reason}`);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!response.ok) {
+        if (response.status === 400 && tokenField === 'max_tokens' && /max_completion_tokens/.test(bodyText)) {
+          tokenField = 'max_completion_tokens';
+          continue;
+        }
+        if (response.status === 400 && effort && /reasoning/i.test(bodyText)) {
+          effort = null;
+          continue;
+        }
+        errors.push(`${model}: HTTP ${response.status} ${bodyText.slice(0, 220)}`);
+        break;
+      }
+
+      let data;
+      try {
+        data = JSON.parse(bodyText);
+      } catch (_) {
+        notePaidFailure(`${model}: answer is not JSON`);
+        throw fail(502, `AI generation stopped at ${model}: answer is not JSON`);
+      }
+      const choice = data.choices?.[0];
+      const content = choice?.message?.content;
+      if (content && content.trim()) return content.trim();
+      notePaidFailure(`${model}: empty response`);
+      throw fail(502, `AI generation stopped at ${model}: empty response (finish_reason: ${choice?.finish_reason || '?'})`);
+    }
+  }
+
+  throw fail(502, `AI generation failed, every model refused: ${errors.join(' | ')}`);
+}
 
 const questionPool = {};
 const audioQuestionPool = {};
@@ -125,55 +255,108 @@ function shuffle(items) {
   return copy;
 }
 
-function parseSyntheticQuestions(rawText, expectedCount) {
-  const text = String(rawText || '').replace(/\r/g, '').trim();
-  const solutionMarker = text.match(/\n\s*(?:={2,}\s*)?(?:LÖSUNGEN|LOESUNGEN|ANTWORTEN|SCHLÜSSEL|SCHLUESSEL|KEYS)(?:\s*={2,})?\s*\n/i);
-  if (!solutionMarker) return [];
+// ── Ответ модели: разбор с допуском отклонений от формата ──
+// Модели (gpt-6-luna в том числе) пишут задания не всегда «genau so»: с жирным шрифтом и
+// заголовками, «Lösungen:» с двоеточием, «1)» вместо «1.», ключом одной строкой. Раньше такой
+// ответ — уже оплаченный — целиком уходил в брак.
+function normalizeModelText(rawText) {
+  return String(rawText || '')
+    .replace(/\r/g, '')
+    .replace(/^[ \t]*```[^\n]*$/gm, '')
+    .replace(/\*\*|`/g, '')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*[-*•][ \t]+(?=\(?[ABCD][).:]|\d{1,2}[.)]\s)/gim, '')
+    .replace(/^[ \t]*Aufgabe[ \t]+(\d{1,2})[ \t]*(?:[:.)][ \t]*|$)/gim, '$1. ')
+    .trim();
+}
 
-  const tasksText = text.slice(0, solutionMarker.index).replace(/^\s*(?:={2,}\s*)?AUFGABEN(?:\s*={2,})?\s*/i, '').trim();
-  const keysText = text.slice(solutionMarker.index + solutionMarker[0].length).trim();
+// Начало раздела ответов. Строка «Antworten Sie …» в тексте задания им не считается.
+const SOLUTION_MARKER =
+  /\n[ \t]*(?:={2,}[ \t]*)?(?:LÖSUNGEN|LOESUNGEN|LÖSUNGSSCHLÜSSEL|LOESUNGSSCHLUESSEL|ANTWORTEN|ANTWORTSCHLÜSSEL|SCHLÜSSEL|SCHLUESSEL|KEYS)\b[ \t]*(?:\([^)\n]*\))?[ \t]*[:=]?[ \t]*(?:={2,})?(?=[ \t]*(?:\n|$|\d))/i;
+// «1: A = текст», «1. B) текст», «1 – C».
+const KEY_LINE =
+  /(?:^|\n)\s*(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+?))?\s*(?=\n|$)/gi;
+// «1-A, 2-C, 3-B» одной строкой.
+const KEY_COMPACT = /(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b/gi;
+// Решение в самом задании: «Lösung: C», «Richtige Antwort: B) текст». «Antwort: — Ja» — реплика.
+const INLINE_KEY =
+  /^(?:Lösung|Loesung|Richtige Antwort|Antwort)\s*:\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+))?$/i;
+
+function makeAnswerKey(letter, answer) {
+  const index = answerLetterToIndex(letter);
+  if (index < 0) return null;
+  const answerText = String(answer || '').replace(/^\(?[ABCD]\)\s*/i, '').trim();
+  return { index, answerText: /^[,;]/.test(answerText) ? '' : answerText };
+}
+
+function readAnswerKeys(keysText) {
   const keyMap = new Map();
-  const keyRegex = /(?:^|\n)\s*(\d{1,2})\s*[\.\):=-]\s*([ABCD])(?:\s*=\s*(.+?))?\s*(?=\n|$)/gi;
-  let keyMatch;
-  while ((keyMatch = keyRegex.exec(keysText))) {
-    const number = Number(keyMatch[1]);
-    const index = answerLetterToIndex(keyMatch[2]);
-    if (number > 0 && index >= 0) {
-      keyMap.set(number, {
-        index,
-        answerText: keyMatch[3] ? keyMatch[3].trim() : ''
-      });
-    }
+  for (const match of keysText.matchAll(KEY_LINE)) {
+    const key = makeAnswerKey(match[2], match[3]);
+    if (Number(match[1]) > 0 && key) keyMap.set(Number(match[1]), key);
   }
+  for (const match of keysText.matchAll(KEY_COMPACT)) {
+    const key = makeAnswerKey(match[2], '');
+    if (Number(match[1]) > 0 && key && !keyMap.has(Number(match[1]))) keyMap.set(Number(match[1]), key);
+  }
+  return keyMap;
+}
+
+function inlineAnswerKey(lines) {
+  for (const line of lines) {
+    const match = line.match(INLINE_KEY);
+    if (match) return makeAnswerKey(match[1], match[2]);
+  }
+  return null;
+}
+
+// Начало ответа модели одной строкой — для журнала и ответа API.
+function answerSnippet(text, max = 1200) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+
+function parseSyntheticQuestions(rawText, expectedCount) {
+  const text = normalizeModelText(rawText);
+  const solutionMarker = text.match(SOLUTION_MARKER);
+  // Без раздела ответов задания всё равно разбираются: ответ может стоять в задании.
+  const markerAt = solutionMarker ? solutionMarker.index : text.length;
+
+  const tasksText = text.slice(0, markerAt).replace(/^\s*(?:={2,}\s*)?AUFGABEN\b[ \t]*:?(?:\s*={2,})?\s*/i, '').trim();
+  const keysText = (solutionMarker ? text.slice(markerAt + solutionMarker[0].length) : '').trim();
+  const keyMap = readAnswerKeys(keysText);
 
   const blocks = tasksText
-    .split(/\n(?=\s*\d{1,2}\.\s+)/)
+    .split(/\n(?=\s*\d{1,2}[.)]\s+)/)
     .map((block) => block.trim())
     .filter(Boolean);
 
   const parsed = [];
   for (const block of blocks) {
-    const numberMatch = block.match(/^\s*(\d{1,2})\.\s*(.*)$/m);
+    const numberMatch = block.match(/^\s*(\d{1,2})[.)]\s*(.*)$/m);
     if (!numberMatch) continue;
 
     const number = Number(numberMatch[1]);
-    const key = keyMap.get(number);
-    if (!key) continue;
+    let key = keyMap.get(number) || null;
 
     const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
     const optionLines = [];
     const bodyLines = [];
     for (const line of lines) {
-      const optionMatch = line.match(/^([ABCD])[\)\.:]\s*(.+)$/i);
+      const optionMatch = line.match(/^\(?([ABCD])[).:]\s*(.+)$/i);
       if (optionMatch) {
         optionLines.push({
           label: optionMatch[1].toUpperCase(),
           value: optionMatch[2].trim()
         });
-      } else if (!/^\d{1,2}\.\s*$/.test(line)) {
-        bodyLines.push(line.replace(/^\d{1,2}\.\s*/, '').trim());
+      } else if (!/^\d{1,2}[.)]\s*$/.test(line)) {
+        bodyLines.push(line.replace(/^\d{1,2}[.)]\s*/, '').trim());
       }
     }
+
+    if (!key) key = inlineAnswerKey(bodyLines);
+    if (!key) continue;
 
     if (optionLines.length !== 4) continue;
     const orderedOptions = ['A', 'B', 'C', 'D'].map((label) => optionLines.find((option) => option.label === label)?.value || '');
@@ -215,7 +398,13 @@ function parseJsonQuestions(rawText) {
   const text = String(rawText || '').trim();
   const jsonMatch = text.match(/\[[\s\S]*\]/);
   const jsonStr = jsonMatch ? jsonMatch[0] : text;
-  const parsed = JSON.parse(jsonStr);
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonStr);
+  } catch {
+    // Не JSON — негодный, но оплаченный ответ: его учитывает маршрут.
+    return [];
+  }
   return Array.isArray(parsed) ? parsed.filter(isValidQuestion) : [];
 }
 
@@ -505,7 +694,7 @@ app.post('/api/generate-questions', async (req, res) => {
     return res.status(400).json({ error: 'level and grammarTopic are required' });
   }
 
-  if (!aitunnelClient) {
+  if (!aiKey()) {
     return res.status(503).json({ error: 'AITUNNEL_API_KEY is not configured' });
   }
 
@@ -570,31 +759,11 @@ Regeln für Lückenübungen:
     topicRule
   });
 
-  const errors = [];
-  let text = null;
-
-  for (const model of AITUNNEL_MODELS) {
-    try {
-      const completion = await aitunnelClient.chat.completions.create({
-        model,
-        max_tokens: 8192,
-        messages: [{ role: 'user', content: prompt }],
-      });
-      const content = completion.choices?.[0]?.message?.content;
-      if (content && content.trim()) {
-        text = content.trim();
-        break;
-      }
-      errors.push(`${model}: empty response`);
-    } catch (err) {
-      const detail = err?.message || String(err);
-      errors.push(`${model}: ${detail}`);
-      console.error(`AI Tunnel error on model ${model}:`, detail);
-    }
-  }
-
-  if (!text) {
-    return res.status(502).json({ error: 'AI Tunnel: all models failed', detail: errors.join(' | ') });
+  let text;
+  try {
+    text = await requestAiText(prompt, 8192);
+  } catch (error) {
+    return res.status(error.statusCode || 502).json({ error: error.message || 'AI request failed' });
   }
 
   try {
@@ -604,8 +773,9 @@ Regeln für Lückenübungen:
     }
 
     if (!valid.length) {
-      console.error('No valid questions parsed. Raw text:', text.slice(0, 500));
-      return res.status(502).json({ error: 'No valid synthetic questions in LLM response' });
+      console.error('No valid questions parsed. Raw text:', answerSnippet(text, 600));
+      notePaidFailure('unreadable answer');
+      return res.status(502).json({ error: 'No valid synthetic questions in LLM response', detail: answerSnippet(text) });
     }
 
     if (valid.length > questionsCount) {
@@ -613,9 +783,11 @@ Regeln für Lückenübungen:
       questionPool[cacheKey].push(...valid.slice(questionsCount));
     }
 
+    notePaidSuccess();
     res.json({ questions: valid.slice(0, questionsCount) });
   } catch (err) {
-    console.error('Synthetic parse error:', err.message, 'Raw text:', text.slice(0, 500));
+    console.error('Synthetic parse error:', err.message, 'Raw text:', answerSnippet(text, 600));
+    notePaidFailure('parse error');
     res.status(502).json({ error: 'Failed to parse LLM response', detail: err.message });
   }
 });
@@ -627,7 +799,7 @@ app.post('/api/generate-audio-questions', async (req, res) => {
     return res.status(400).json({ error: 'level is required' });
   }
 
-  if (!aitunnelClient) {
+  if (!aiKey()) {
     return res.status(503).json({ error: 'AITUNNEL_API_KEY is not configured' });
   }
 
@@ -647,31 +819,11 @@ app.post('/api/generate-audio-questions', async (req, res) => {
     exclude
   });
 
-  const errors = [];
-  let text = null;
-
-  for (const model of AITUNNEL_MODELS) {
-    try {
-      const completion = await aitunnelClient.chat.completions.create({
-        model,
-        max_tokens: 4096,
-        messages: [{ role: 'user', content: prompt }],
-      });
-      const content = completion.choices?.[0]?.message?.content;
-      if (content && content.trim()) {
-        text = content.trim();
-        break;
-      }
-      errors.push(`${model}: empty response`);
-    } catch (err) {
-      const detail = err?.message || String(err);
-      errors.push(`${model}: ${detail}`);
-      console.error(`AI Tunnel audio error on model ${model}:`, detail);
-    }
-  }
-
-  if (!text) {
-    return res.status(502).json({ error: 'AI Tunnel: all models failed', detail: errors.join(' | ') });
+  let text;
+  try {
+    text = await requestAiText(prompt, 4096);
+  } catch (error) {
+    return res.status(error.statusCode || 502).json({ error: error.message || 'AI request failed' });
   }
 
   try {
@@ -690,8 +842,9 @@ app.post('/api/generate-audio-questions', async (req, res) => {
     }
 
     if (!valid.length) {
-      console.error('No valid audio questions parsed. Raw text:', text.slice(0, 500));
-      return res.status(502).json({ error: 'No valid audio questions in LLM response' });
+      console.error('No valid audio questions parsed. Raw text:', answerSnippet(text, 600));
+      notePaidFailure('unreadable answer');
+      return res.status(502).json({ error: 'No valid audio questions in LLM response', detail: answerSnippet(text) });
     }
 
     if (valid.length > questionsCount) {
@@ -699,9 +852,11 @@ app.post('/api/generate-audio-questions', async (req, res) => {
       audioQuestionPool[cacheKey].push(...valid.slice(questionsCount));
     }
 
+    notePaidSuccess();
     res.json({ questions: valid.slice(0, questionsCount) });
   } catch (err) {
-    console.error('Audio parse error:', err.message, 'Raw text:', text.slice(0, 500));
+    console.error('Audio parse error:', err.message, 'Raw text:', answerSnippet(text, 600));
+    notePaidFailure('parse error');
     res.status(502).json({ error: 'Failed to parse audio LLM response', detail: err.message });
   }
 });
